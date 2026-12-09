@@ -4,7 +4,7 @@ The Android arm64 flavor of EIE uses a TurboQuant llama.cpp fork and a JNI
 wrapper. It loads GGUF models and emits tokens; memory, identity, orchestration
 and application behavior belong to the client.
 
-**Publication status, 14 September 2026:** [native CPU bundles](https://github.com/deharoalexandre-cyber/EIE/releases/tag/android-neon-2026.09.14)
+**Publication status, 14 September 2026:** [native CPU bundles](https://github.com/ELYNE-CORP/EIE/releases/tag/android-neon-2026.09.14)
 are available for arm64 `dotprod` and `i8mm`: EIE HTTP server, shared libraries,
 headers, notices, manifests and a device-validation script. Both passed on a
 Galaxy Z Flip6 / SM8650 / Android 16 with **Gemma 4 E2B QAT Q4_0**, not Q4_K_M.

@@ -1,6 +1,6 @@
 # EIE on macOS: prebuilt bundles (Intel and Apple Silicon)
 
-Two bundles are published on the [releases page](https://github.com/deharoalexandre-cyber/EIE/releases):
+Two bundles are published on the [releases page](https://github.com/ELYNE-CORP/EIE/releases):
 
 | Bundle | Target | Backend | Status |
 |---|---|---|---|
@@ -65,7 +65,7 @@ Markdown receipt in `docs/benchmarks/data/`.
 ## Build from source
 
 ```bash
-git clone --recursive https://github.com/deharoalexandre-cyber/EIE.git && cd EIE
+git clone --recursive https://github.com/ELYNE-CORP/EIE.git && cd EIE
 git -C llama.cpp apply ../patches/ews-runtime-2168b0.patch     # required since 7 September 2026
 ./scripts/build-macos-arm64.sh                                 # Apple Silicon (also cross-compiles from Intel)
 ./scripts/build-macos-x86_64.sh                                # Intel (static, portable)

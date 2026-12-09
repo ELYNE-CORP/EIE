@@ -14,7 +14,7 @@
 - **What is verified:** bounded Windows/CUDA serving and EWS tests, Windows/HIP chat and embeddings plus a separate GLM/EWS HTTP trial on one AMD `gfx1151` machine, Intel macOS serving, Windows x64 CPU serving on a consumer laptop, and Android CPU text chat on a Z Flip6 have local maintainer-run receipts. Apple Silicon/Metal and the older multi-device Android timings remain separately labelled *maintainer-reported*.
 - **What is experimental:** EWS, an optional expert-weight streaming path for selected MoE models; GLM-5.3-Flash uses a separate experimental runtime.
 - **Where to check:** [capability status](#capability-status), [claim-by-claim evidence](docs/CLAIMS_AUDIT.md) and [remaining work](docs/ROADMAP_TO_CLAIMS.md).
-- **Prebuilt bundles:** [macOS, Intel and Apple Silicon](docs/macos.md) · [Windows x64 CPU](docs/windows.md) · [Android arm64 and mobile components](mobile/README.md) · [all releases](https://github.com/deharoalexandre-cyber/EIE/releases).
+- **Prebuilt bundles:** [macOS, Intel and Apple Silicon](docs/macos.md) · [Windows x64 CPU](docs/windows.md) · [Android arm64 and mobile components](mobile/README.md) · [all releases](https://github.com/ELYNE-CORP/EIE/releases).
 - **GLM-5.3-Flash reports:** [experiment guide](docs/GLM_EWS_EXPERIMENT.md) · [native baseline](docs/benchmarks/glm53-native-next-20260908.md) · [EWS](docs/benchmarks/glm53-ews-next-20260908.md) · [EWS with GPU experts](docs/benchmarks/glm53-ews-gpu-next-20260908.md) · [routing](docs/benchmarks/glm53-routing-20260914.md).
 
 ## What you can build with EIE
@@ -135,7 +135,7 @@ The old **“30% less VRAM / 2x faster than Ollama”** assertions are withdrawn
 
 ## EIE Mobile (Android)
 
-**Downloadable native CPU bundles:** [Android arm64 `dotprod` and `i8mm`](https://github.com/deharoalexandre-cyber/EIE/releases/tag/android-neon-2026.09.14), with EIE HTTP server, shared libraries, headers, licenses and SHA-256 manifests. [Run/rebuild guide](mobile/ANDROID_BUNDLE.md).
+**Downloadable native CPU bundles:** [Android arm64 `dotprod` and `i8mm`](https://github.com/ELYNE-CORP/EIE/releases/tag/android-neon-2026.09.14), with EIE HTTP server, shared libraries, headers, licenses and SHA-256 manifests. [Run/rebuild guide](mobile/ANDROID_BUNDLE.md).
 
 **Locally verified on 14 September:** both CPU variants run **Gemma 4 E2B QAT Q4_0** on a **Galaxy Z Flip6 (SM8650, Android 16)**. The release tests pass 628 native serving assertions per variant, matching buffered/SSE arithmetic answers and three 64-token generations per variant. [Receipt and limits](docs/benchmarks/android-neon-zflip6-20260914.md) / [per-request JSON, exact binaries and model hashes](docs/benchmarks/data/android-neon-zflip6-20260914.json). Raw dedicated ADB/server/HTTP outputs are downloadable with the release; earlier trials are retained too. These are CPU text-chat bundles, **not an APK, Android EWS, GPU/NPU or vision qualification**. Model weights are not included.
 
@@ -211,7 +211,7 @@ There is **no `auto` selector**; unknown names fall back to F16. Separate K/V se
 For the **default TurboQuant path below**, initialize the pinned fork and apply its runtime patch **once**, before inference builds, including non-EWS profiles. The wrapper references fields added by that patch:
 
 ```bash
-git clone https://github.com/deharoalexandre-cyber/EIE.git
+git clone https://github.com/ELYNE-CORP/EIE.git
 cd EIE
 git submodule update --init llama.cpp
 git -C llama.cpp apply ../patches/ews-runtime-2168b0.patch
@@ -394,7 +394,7 @@ For the current software project, cite the repository and identify the exact sou
   title        = {EIE: Elyne Inference Engine},
   year         = {2026},
   howpublished = {GitHub repository},
-  url          = {https://github.com/deharoalexandre-cyber/EIE},
+  url          = {https://github.com/ELYNE-CORP/EIE},
   note         = {Specify the source revision and, for performance claims, the measurement report used.}
 }
 ```

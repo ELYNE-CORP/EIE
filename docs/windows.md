@@ -1,6 +1,6 @@
 # EIE on Windows: prebuilt CPU bundle (x64)
 
-One bundle is published on the [releases page](https://github.com/deharoalexandre-cyber/EIE/releases):
+One bundle is published on the [releases page](https://github.com/ELYNE-CORP/EIE/releases):
 
 | Bundle | Target | Backend | Status |
 |---|---|---|---|
@@ -66,7 +66,7 @@ next to the Markdown receipt in `docs/benchmarks/data/`.
 ## Build from source
 
 ```powershell
-git clone --recursive https://github.com/deharoalexandre-cyber/EIE.git
+git clone --recursive https://github.com/ELYNE-CORP/EIE.git
 cd EIE
 git -C llama.cpp apply ..\patches\ews-runtime-2168b0.patch     # required since 7 September 2026
 scripts\build-windows-cpu.bat                                   # -> build-windows-cpu\eie-server.exe
