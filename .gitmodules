@@ -6,3 +6,6 @@
 	path = llama-prism
 	url = https://github.com/PrismML-Eng/llama.cpp.git
 	branch = prism
+[submodule "llama-upstream"]
+	path = llama-upstream
+	url = https://github.com/ggml-org/llama.cpp.git

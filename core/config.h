@@ -22,6 +22,7 @@ struct ServerConfig {
     std::map<std::string, GroupConfig> groups;
     std::map<std::string, std::string> models; // alias -> path
     std::map<std::string, int> ews_slots;      // alias -> physical expert slots
+    std::map<std::string, int> mtp_draft_tokens;
     std::map<std::string, bool> ews_trace;    // alias -> opt-in last-request routing histogram
     std::map<std::string, int> gpu_layers;     // alias -> offloaded layers
     std::map<std::string, bool> cpu_moe;       // alias -> CPU expert matmuls
@@ -43,7 +44,7 @@ inline ServerConfig loadConfig(const std::string& path) {
         return cfg;
     }
 
-    enum class Section { TOP, GROUPS, MODELS, EWS_SLOTS, EWS_TRACE, GPU_LAYERS, CPU_MOE, THREADS };
+    enum class Section { TOP, GROUPS, MODELS, EWS_SLOTS, MTP_DRAFT_TOKENS, EWS_TRACE, GPU_LAYERS, CPU_MOE, THREADS };
     Section section = Section::TOP;
     GroupConfig cur;
     bool has_cur = false;
@@ -97,6 +98,7 @@ inline ServerConfig loadConfig(const std::string& path) {
             if (key == "groups" && val.empty()) { section = Section::GROUPS; continue; }
             if (key == "models" && val.empty()) { section = Section::MODELS; continue; }
             if (key == "ews_slots" && val.empty()) { section = Section::EWS_SLOTS; continue; }
+            if (key == "mtp_draft_tokens" && val.empty()) { section = Section::MTP_DRAFT_TOKENS; continue; }
             if (key == "ews_trace" && val.empty()) { section = Section::EWS_TRACE; continue; }
             if (key == "gpu_layers" && val.empty()) { section = Section::GPU_LAYERS; continue; }
             if (key == "cpu_moe" && val.empty()) { section = Section::CPU_MOE; continue; }
@@ -137,6 +139,8 @@ inline ServerConfig loadConfig(const std::string& path) {
             if (!key.empty() && !val.empty()) cfg.models[key] = val;
         } else if (section == Section::EWS_SLOTS) {
             if (!key.empty() && !val.empty()) cfg.ews_slots[key] = std::stoi(val);
+        } else if (section == Section::MTP_DRAFT_TOKENS) {
+            if (!key.empty() && !val.empty()) cfg.mtp_draft_tokens[key] = std::stoi(val);
         } else if (section == Section::EWS_TRACE) {
             if (!key.empty() && !val.empty()) cfg.ews_trace[key] = (val == "true");
         } else if (section == Section::GPU_LAYERS) {

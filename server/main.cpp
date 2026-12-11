@@ -81,6 +81,7 @@ int main(int argc, char** argv) {
     }
 
     for (const auto & [alias, count] : cfg.ews_slots) models.setExpertSlots(alias, count);
+    for (const auto & [alias, count] : cfg.mtp_draft_tokens) models.setMtpDraftTokens(alias, count);
     for (const auto & [alias, enabled] : cfg.ews_trace) models.setExpertTrace(alias, enabled);
     for (const auto & [alias, count] : cfg.gpu_layers) models.setGpuLayers(alias, count);
     for (const auto & [alias, enabled] : cfg.cpu_moe) models.setCpuMoe(alias, enabled);

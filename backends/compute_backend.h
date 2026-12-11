@@ -9,6 +9,8 @@
 #include <functional>
 #include "routing_histogram.h"
 
+class common_peg_arena;
+
 namespace eie {
 
 enum class BackendType { CUDA, HIP, CPU };
@@ -37,6 +39,7 @@ struct ModelParams {
     int n_gpu_layers = 99;
     int n_threads = 0; // 0 = automatique (moitié des cœurs) ; `threads:` du preset pour forcer
     int ews_slots = 0; // Per-model expert cache; 0 preserves normal loading.
+    int mtp_draft_tokens = 0; // Maximum tokens drafted by an embedded MTP head.
     bool cpu_moe = false;
     bool ews_trace = false;
     KvConfig kv;
@@ -60,6 +63,7 @@ struct ChatPrompt {
     bool parse_tool_calls = false;
     int parser_format = 0;
     std::string parser, generation_prompt, grammar;
+    std::shared_ptr<const common_peg_arena> parser_arena;
     bool grammar_lazy = false;
     struct GrammarTrigger {
         int type = 0;
@@ -114,6 +118,8 @@ struct InferenceResult {
     int tokens = 0;
     int prompt_tokens = 0; // Actual retained tokenized prompt, including reused KV prefix.
     int reused_tokens = 0; // préfixe KV réutilisé (0 = préfill complet)
+    int drafted_tokens = 0;
+    int accepted_draft_tokens = 0;
     float latency_ms = 0;
     bool ok = true;
 };

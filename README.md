@@ -206,6 +206,7 @@ There is **no `auto` selector**; unknown names fall back to F16. Separate K/V se
 
 - **Default TurboQuant/EWS:** use the pinned submodule and `ews-runtime-2168b0.patch` in the commands below.
 - **Optional PrismML llama.cpp:** initialize `llama-prism` and select it with `-DEIE_LLAMA_RUNTIME=prism`. This path was selected for Bonsaï's ternary-weight qualification; Gemma and Nomic were also checked on the same binary. It has no EIE EWS port.
+- **Qwen4-35B-A3B / native MTP:** select `-DEIE_LLAMA_RUNTIME=upstream` and set `mtp_draft_tokens` for the model. See [the Qwen4 setup](#qwen4-35b-a3b-with-mtp).
 - **GLM-5.3-Flash 320B / EWS:** use the [separate-checkout recipe](docs/GLM_EWS_EXPERIMENT.md#reproduce-in-a-separate-checkout), with its GLM-specific runtime revision and patch. The [earlier laptop profile](docs/GLM_EWS_EXPERIMENT.md#gpu-placement-reproduction) was hybrid; the [later AMD X2 profile](docs/benchmarks/glm53-ews-hip-x2-20261124.md) placed 47/47 layers on ROCm0 with EWS. Do not stack the GLM patch on an already Gemma-patched runtime.
 
 For the **default TurboQuant path below**, initialize the pinned fork and apply its runtime patch **once**, before inference builds, including non-EWS profiles. The wrapper references fields added by that patch:
@@ -228,6 +229,33 @@ cmake --build build-prism --target eie-server
 ```
 
 On Windows, configure with `-G "Visual Studio 17 2022" -A x64` and build with `--config Release`. Set `type_k: f16` and `type_v: f16` in the serving config because the default `turbo3` KV type belongs to TurboQuant. Leave `ews_slots` at zero. Build recipes do not establish compatibility with every GGUF or device.
+
+### Qwen4-35B-A3B with MTP
+
+```bash
+git submodule update --init llama-upstream
+cmake -S . -B build-qwen4 -DEIE_LLAMA_RUNTIME=upstream -DCMAKE_BUILD_TYPE=Release
+cmake --build build-qwen4 --config Release --target eie-server
+```
+
+Use the first shard of a Qwen4 GGUF with an embedded MTP head. Keep all shards together, including the per-layer embedding tensor. For example, use the updated December 7 quantization from [Unsloth](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/main/MTP/README.md).
+
+```yaml
+host: 127.0.0.1
+auto_discover: false
+n_ctx: 4096
+type_k: f16
+type_v: f16
+models:
+  qwen4-35b: /models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
+mtp_draft_tokens:
+  qwen4-35b: 3
+preload: [qwen4-35b]
+```
+
+Start `eie-server -c qwen4.yaml` and use the standard chat API. Depths 1–4 enable MTP. Depth 0 selects regular decoding for A/B measurement. The server logs how many tokens the head proposed and the target accepted. The upstream build requires resident or conventionally offloaded GGUF weights. EWS is available in the separate TurboQuant build. For MTP-enabled aliases, each request prefills its entire prompt so the target and draft start in sync.
+
+The optional serving contract can test native MTP with a smaller real model. Configure with `-DEIE_BUILD_SERVING_TESTS=ON`, build `serving-model-contract` and run it with `--mtp MODEL_GGUF 3` against an embedded-head Qwen3.5-0.8B GGUF. GPU throughput and the full Qwen4-35B inference path require qualification on the intended hardware.
 
 ### Windows (CUDA)
 

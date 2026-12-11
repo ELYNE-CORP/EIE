@@ -93,15 +93,19 @@ int main(int argc, char** argv) {
             check(sampler != nullptr, "penalty sampler API mismatch");
             llama_sampler_free(sampler);
             common_chat_params rendered;
-            rendered.prompt = "question<assistant><think>";
+            const std::string open_prompt = "question<assistant><think>";
+            auto prompt = open_prompt;
             rendered.supports_thinking = true;
             rendered.thinking_start_tag = "<think>";
             rendered.thinking_end_tags = {"</think>"};
-            check(eie::answerOnlyPrompt(rendered) == rendered.prompt + "</think>", "open reasoning prefix not closed");
-            rendered.prompt += "</think>";
-            check(eie::answerOnlyPrompt(rendered) == rendered.prompt, "closed reasoning prefix changed");
-            rendered.prompt = "quoted <think> in user text<assistant>";
-            check(eie::answerOnlyPrompt(rendered) == rendered.prompt, "user text changed");
+            eie::closeThinking(prompt, rendered);
+            check(prompt == open_prompt + "</think>", "open reasoning prefix not closed");
+            eie::closeThinking(prompt, rendered);
+            check(prompt == open_prompt + "</think>", "closed reasoning prefix changed");
+            const std::string quoted = "quoted <think> in user text<assistant>";
+            prompt = quoted;
+            eie::closeThinking(prompt, rendered);
+            check(prompt == quoted, "user text changed");
             for (const auto * name : {"turbo2", "turbo3", "turbo4"}) {
                 const auto type = eie::mapKvType(name);
                 std::cout << name << " -> " << ggml_type_name(type) << '\n';
@@ -121,18 +125,32 @@ int main(int argc, char** argv) {
             std::cout << nlohmann::json({{"result", "pass"}, {"prompt", prompt}, {"weights_loaded", false}}).dump() << '\n';
             return 0;
         }
-        check(argc == 3, "usage: serving-model-contract MODEL_GGUF EWS_SLOTS (0 for normal loading)");
+        const bool mtp = argc == 4 && std::string(argv[1]) == "--mtp";
+        check(argc == 3 || mtp, "usage: serving-model-contract MODEL_GGUF EWS_SLOTS or --mtp MODEL_GGUF DEPTH");
         ProbeBackend b;
         b.init(0);
         eie::ModelParams p;
-        p.path = argv[1]; p.alias = "contract"; p.ews_slots = std::stoi(argv[2]);
-        p.kv.type_k = p.kv.type_v = "f16"; p.kv.n_ctx = 512;
+        p.path = argv[mtp ? 2 : 1]; p.alias = "contract"; p.ews_slots = mtp ? 0 : std::stoi(argv[2]);
+        p.kv.type_k = p.kv.type_v = "f16"; p.kv.n_ctx = mtp ? 1024 : 512;
+        if (mtp) { p.n_threads = 4; p.n_gpu_layers = 0; }
         check(b.load(p), "model load failed");
         const auto prompt = b.formatChat({{"user", "Write one short sentence about a blue bicycle."}});
         check(!prompt.empty(), "native prompt template missing");
         const int expected_prompt = b.promptCount(prompt);
         eie::SamplingParams s;
         s.temperature = 0; s.max_tokens = 32; s.one_shot = true;
+        if (mtp) {
+            const auto stable_prompt = b.formatChat({{"user",
+                "Write the numbers 1 through 16 in order, separated by commas. Output just the list."}});
+            const auto classic = b.chat(stable_prompt, s);
+            check(classic.ok && !classic.text.empty(), "classic decoding failed");
+            b.unload();
+            p.mtp_draft_tokens = std::stoi(argv[3]);
+            check(p.mtp_draft_tokens > 0 && b.load(p), "MTP model load failed");
+            const auto speculative = b.chat(stable_prompt, s);
+            check(speculative.ok && speculative.text == classic.text && speculative.tokens == classic.tokens,
+                  "greedy list differs with MTP");
+        }
         const auto reference = b.chat(prompt, s);
         check(reference.ok && !reference.text.empty(), "reference failed");
         check(reference.prompt_tokens == expected_prompt, "usage differs from actual tokenizer");
@@ -141,6 +159,10 @@ int main(int argc, char** argv) {
         const auto streamed = b.chat(prompt, s);
         check(streamed.ok && wire == reference.text && streamed.text == reference.text, "SSE helper output differs");
         check(streamed.tokens == reference.tokens && streamed.prompt_tokens == expected_prompt, "stream usage differs");
+        if (mtp) {
+            check(streamed.accepted_draft_tokens > 0, "MTP did not accept a draft token");
+            check(streamed.drafted_tokens > streamed.accepted_draft_tokens, "MTP rollback was not exercised");
+        }
         const auto word = reference.text.find_first_not_of(" \r\n\t");
         check(word != std::string::npos, "reference is whitespace only");
         const auto stop = reference.text.substr(0, reference.text.find_first_of(" \r\n\t", word));
@@ -157,14 +179,15 @@ int main(int argc, char** argv) {
         check(one_shot.ok && one_shot.text == reference.text, "one-shot changed output");
         s.one_shot = false;
         const auto reused = b.chat(prompt, s);
-        check(reused.ok && reused.text == reference.text && reused.reused_tokens > 0, "one-shot damaged persistent KV");
+        check(reused.ok && reused.text == reference.text && (mtp ? reused.reused_tokens == 0 : reused.reused_tokens > 0),
+              "one-shot damaged subsequent chat");
         s.on_token = [](const auto&) { return false; };
         const auto cancelled = b.chat(prompt, s);
         check(!cancelled.ok && cancelled.finish_reason == "cancelled", "callback cancellation failed");
         s.on_token = {};
         const auto after_cancel = b.chat(prompt, s);
         check(after_cancel.ok && after_cancel.text == reference.text, "recovery after cancellation failed");
-        s.truncate_prompt = false; s.max_tokens = 512;
+        s.truncate_prompt = false; s.max_tokens = p.kv.n_ctx;
         const auto overflow = b.chat(prompt, s);
         check(!overflow.ok && overflow.error == "context_length_exceeded", "overflow error missing");
         s.max_tokens = 32;
@@ -173,6 +196,7 @@ int main(int argc, char** argv) {
         std::cout << nlohmann::json({{"result", "pass"}, {"slots", p.ews_slots},
             {"prompt_tokens", expected_prompt}, {"completion_tokens", reference.tokens},
             {"text", reference.text}, {"reused_tokens", reused.reused_tokens},
+            {"mtp_drafted", streamed.drafted_tokens}, {"mtp_accepted", streamed.accepted_draft_tokens},
             {"ews", b.streamingStats()}}).dump() << '\n';
         return 0;
     } catch (const std::exception& e) {

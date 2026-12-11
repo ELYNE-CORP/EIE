@@ -18,6 +18,9 @@
 #include "expert_stream.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
+#ifdef EIE_HAS_MTP
+#include "mtp_decoder.h"
+#endif
 #include <mutex>
 #include <thread>
 #include <algorithm>
@@ -91,16 +94,37 @@ static llama_sampler * penaltySampler(llama_sampler * (*init)(int32_t, int32_t, 
     return init(n_vocab, 256, repeat, 0.0f, present);
 }
 
-static std::string answerOnlyPrompt(common_chat_params rendered) {
+static void closeThinking(std::string& prompt, const common_chat_params& rendered) {
     // Some templates ignore enable_thinking=false and leave reasoning open.
     const auto & start = rendered.thinking_start_tag;
     if (rendered.supports_thinking && !start.empty() && !rendered.thinking_end_tags.empty() &&
-        rendered.prompt.size() >= start.size() &&
-        rendered.prompt.compare(rendered.prompt.size() - start.size(), start.size(), start) == 0) {
-        rendered.prompt += rendered.thinking_end_tags.front();
+        prompt.size() >= start.size() &&
+        prompt.compare(prompt.size() - start.size(), start.size(), start) == 0) {
+        prompt += rendered.thinking_end_tags.front();
     }
-    return rendered.prompt;
 }
+
+// Keep batch ownership and the context API difference in one place.
+class DecodeBatch {
+#ifdef EIE_HAS_MTP
+    common_batch batch_;
+public:
+    DecodeBatch(llama_context* ctx, int) : batch_(ctx) {}
+    void clear() { batch_.clear(); }
+    void add(llama_token id, llama_pos pos, bool output) { batch_.add(id, pos, 0, output); }
+    int decode(llama_context* ctx) { return llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch_.get()); }
+#else
+    llama_batch batch_;
+public:
+    DecodeBatch(llama_context*, int capacity) : batch_(llama_batch_init(capacity, 0, 1)) {}
+    ~DecodeBatch() { llama_batch_free(batch_); }
+    void clear() { common_batch_clear(batch_); }
+    void add(llama_token id, llama_pos pos, bool output) { common_batch_add(batch_, id, pos, {0}, output); }
+    int decode(llama_context* ctx) { return llama_decode(ctx, batch_); }
+#endif
+    DecodeBatch(const DecodeBatch&) = delete;
+    DecodeBatch& operator=(const DecodeBatch&) = delete;
+};
 
 class CpuBackend : public ComputeBackend {
 protected:
@@ -115,15 +139,17 @@ protected:
     std::unique_ptr<ExpertStream> expert_stream_;
     bool trace_default_ = false;
     bool embed_mode_ = false;
+    int mtp_depth_ = 0;
+#ifdef EIE_HAS_MTP
+    std::unique_ptr<MtpDecoder> mtp_;
+#endif
     // KV-reuse : tokens (prompt + génération) encore présents dans le cache KV.
     // Le préfixe commun avec la requête suivante n'est pas re-préfillé.
     std::vector<llama_token> cache_tokens_;
 
-    // (Re)crée le contexte en mode génération ou embedding (mêmes poids).
-    llama_context* makeContext(bool embeddings) {
-        if (embeddings && expert_stream_) return nullptr;
+    llama_context_params contextParams(bool embeddings, const KvConfig& kv) {
         llama_context_params cp = llama_context_default_params();
-        cp.n_ctx = kv_.n_ctx;
+        cp.n_ctx = kv.n_ctx;
         cp.n_threads = threads_;
         cp.n_threads_batch = threads_;
         if (embeddings) {
@@ -131,24 +157,45 @@ protected:
             cp.n_batch = cp.n_ubatch = 2048; // encodeurs : la séquence en un seul ubatch
             cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
         } else {
-            cp.flash_attn_type = kv_.flash_attn ? LLAMA_FLASH_ATTN_TYPE_AUTO
+            cp.flash_attn_type = kv.flash_attn ? LLAMA_FLASH_ATTN_TYPE_AUTO
                                                 : LLAMA_FLASH_ATTN_TYPE_DISABLED;
-            cp.type_k = mapKvType(kv_.type_k);
-            cp.type_v = mapKvType(kv_.type_v);
+            cp.type_k = mapKvType(kv.type_k);
+            cp.type_v = mapKvType(kv.type_v);
+#ifdef EIE_HAS_MTP
+            cp.n_rs_seq = mtp_depth_;
+            cp.n_outputs_max = cp.n_outputs_max_per_seq = 1 + mtp_depth_;
+#endif
         }
         if (expert_stream_) expert_stream_->configure(cp);
-        return llama_init_from_model(model_, cp);
+        return cp;
+    }
+
+    bool replaceContext(bool embeddings, const KvConfig& kv) {
+        if (embeddings && expert_stream_) return false;
+        auto cp = contextParams(embeddings, kv);
+        std::unique_ptr<llama_context, decltype(&llama_free)> target(llama_init_from_model(model_, cp), llama_free);
+        if (!target) return false;
+#ifdef EIE_HAS_MTP
+        std::unique_ptr<MtpDecoder> mtp;
+        if (mtp_depth_ > 0 && !embeddings) {
+            mtp = std::make_unique<MtpDecoder>(model_, target.get(), cp, mtp_depth_);
+            if (!mtp->valid()) {
+                std::cerr << "[MTP] " << alias << " could not initialize MTP with partial rollback" << std::endl;
+                return false;
+            }
+        }
+        mtp_ = std::move(mtp);
+#endif
+        if (ctx_) llama_free(ctx_);
+        ctx_ = target.release();
+        embed_mode_ = embeddings;
+        cache_tokens_.clear();
+        return true;
     }
 
     bool switchMode(bool embeddings) {
         if (embed_mode_ == embeddings && ctx_) return true;
-        llama_context* nctx = makeContext(embeddings);
-        if (!nctx) return false;
-        if (ctx_) llama_free(ctx_);
-        ctx_ = nctx;
-        embed_mode_ = embeddings;
-        cache_tokens_.clear(); // nouveau contexte : cache KV perdu
-        return true;
+        return replaceContext(embeddings, kv_);
     }
 
 public:
@@ -172,8 +219,21 @@ public:
         threads_ = p.n_threads > 0 ? p.n_threads
                  : (int)std::max(1u, std::thread::hardware_concurrency() / 2);
         kv_ = p.kv;
+        mtp_depth_ = p.mtp_draft_tokens;
 
         llama_model_params mp = llama_model_default_params();
+#ifdef EIE_HAS_MTP
+        if (mtp_depth_ < 0 || mtp_depth_ > 4) {
+            std::cerr << "[MTP] " << alias << " requires mtp_draft_tokens between 0 and 4" << std::endl;
+            return false;
+        }
+        mp.load_mtp = mtp_depth_ > 0;
+#else
+        if (mtp_depth_ != 0) {
+            std::cerr << "[MTP] " << alias << " requires the upstream llama.cpp runtime" << std::endl;
+            return false;
+        }
+#endif
         const llama_model_tensor_buft_override cpu_experts[] = {
             {"\\.ffn_.*_exps\\.weight", ggml_backend_cpu_buffer_type()}, {nullptr, nullptr}};
         if (p.cpu_moe) mp.tensor_buft_overrides = cpu_experts;
@@ -187,7 +247,7 @@ public:
 #endif
         if (p.ews_slots != 0) {
 #ifndef EIE_HAS_EWS
-            std::cerr << "EWS is unavailable with the PrismML llama.cpp runtime" << std::endl;
+            std::cerr << "EWS requires the TurboQuant llama.cpp runtime" << std::endl;
             return false;
 #else
             try { expert_stream_ = std::make_unique<ExpertStream>(path_, p.ews_slots); }
@@ -202,33 +262,26 @@ public:
             std::cerr << "[" << name() << "] failed to load model: " << path_ << std::endl;
             return false;
         }
+#ifdef EIE_HAS_MTP
+        if (mtp_depth_ > 0 && llama_model_n_layer_nextn(model_) <= 0) {
+            std::cerr << "[MTP] " << alias << " requires a GGUF with an embedded MTP head" << std::endl;
+            unload();
+            return false;
+        }
+#endif
         if (expert_stream_) {
             try { expert_stream_->bind(model_); }
             catch (const std::exception & e) { std::cerr << e.what() << std::endl; unload(); return false; }
         }
 
-        llama_context_params cp = llama_context_default_params();
-        cp.n_ctx = kv_.n_ctx;
-        cp.n_threads = threads_;
-        cp.n_threads_batch = threads_;
-        cp.flash_attn_type = kv_.flash_attn ? LLAMA_FLASH_ATTN_TYPE_AUTO
-                                            : LLAMA_FLASH_ATTN_TYPE_DISABLED;
-        cp.type_k = mapKvType(kv_.type_k);
-        cp.type_v = mapKvType(kv_.type_v);
-
-        if (expert_stream_) expert_stream_->configure(cp);
-        ctx_ = llama_init_from_model(model_, cp);
-        if (!ctx_ && (cp.type_k != GGML_TYPE_F16 || cp.type_v != GGML_TYPE_F16)) {
+        if (!replaceContext(false, kv_) && (kv_.type_k != "f16" || kv_.type_v != "f16")) {
             std::cerr << "[" << name() << "] context init failed with kv="
                       << kv_.type_k << "/" << kv_.type_v << ", retrying f16" << std::endl;
-            cp.type_k = GGML_TYPE_F16;
-            cp.type_v = GGML_TYPE_F16;
             kv_.type_k = kv_.type_v = "f16";
-            ctx_ = llama_init_from_model(model_, cp);
+            replaceContext(false, kv_);
         }
         if (!ctx_) {
-            llama_model_free(model_);
-            model_ = nullptr;
+            unload();
             return false;
         }
 
@@ -243,6 +296,7 @@ public:
         std::cout << "[" << name() << "] loaded: " << alias
                   << " kv=" << kv_.type_k << "/" << kv_.type_v
                   << " ctx=" << kv_.n_ctx
+                  << " mtp_draft_tokens=" << mtp_depth_
                   << " threads=" << threads_ << std::endl;
         return true;
     }
@@ -266,7 +320,11 @@ public:
         }
         if (wants_tools) {
             const auto caps = common_chat_templates_get_caps(tmpls_.get());
+#ifdef EIE_HAS_MTP
+            if (!caps.value("supports_tools", false) || !caps.value("supports_tool_calls", false)) {
+#else
             if (!caps.at("supports_tools") || !caps.at("supports_tool_calls")) {
+#endif
                 out.error = "model chat template cannot describe and parse tool calls";
                 return out;
             }
@@ -305,12 +363,19 @@ public:
                 out.error = "model chat template cannot enforce tool_choice=required";
                 return out;
             }
-            out.prompt = options.enable_thinking ? rendered.prompt : answerOnlyPrompt(rendered);
             out.parse_chat_output = !options.tools.empty() && !rendered.parser.empty();
             out.parse_tool_calls = wants_tools;
             out.parser_format = static_cast<int>(rendered.format);
+#ifdef EIE_HAS_MTP
+            out.prompt = rendered.prompt.str();
+            out.parser_arena = std::make_shared<common_peg_arena>(std::move(rendered.parser));
+#else
+            out.prompt = std::move(rendered.prompt);
             out.parser = std::move(rendered.parser);
-            out.generation_prompt = rendered.generation_prompt + out.prompt.substr(rendered.prompt.size());
+#endif
+            const auto prompt_size = out.prompt.size();
+            if (!options.enable_thinking) closeThinking(out.prompt, rendered);
+            out.generation_prompt = rendered.generation_prompt + out.prompt.substr(prompt_size);
             out.grammar = std::move(rendered.grammar);
             out.grammar_lazy = rendered.grammar_lazy;
             for (const auto& trigger : rendered.grammar_triggers)
@@ -375,20 +440,32 @@ public:
         // One-shot : contexte éphémère, le cache KV du chat reste intact
         // (fix « bug n°1 » d'Elyne Mobile, version serveur).
         llama_context* run_ctx = ctx_;
+        std::unique_ptr<llama_context, decltype(&llama_free)> one_shot_ctx(nullptr, llama_free);
+#ifdef EIE_HAS_MTP
+        std::unique_ptr<MtpDecoder> one_shot_mtp;
+        auto* mtp = mtp_.get();
+#endif
         if (s.one_shot) {
-            run_ctx = makeContext(false);
+            auto cp = contextParams(false, kv_);
+            one_shot_ctx.reset(llama_init_from_model(model_, cp));
+            run_ctx = one_shot_ctx.get();
             if (!run_ctx) {
                 r.ok = false;
                 r.error = "one-shot context failed";
                 return r;
             }
+#ifdef EIE_HAS_MTP
+            if (mtp) {
+                one_shot_mtp = std::make_unique<MtpDecoder>(model_, run_ctx, cp, mtp_depth_);
+                mtp = one_shot_mtp.get();
+            }
+#endif
         }
 
         auto tokens = common_tokenize(run_ctx, prompt, true, true);
         int n_ctx = (int)llama_n_ctx(run_ctx);
         bool truncated = false;
         if (!s.truncate_prompt && (int64_t)tokens.size() + s.max_tokens > n_ctx) {
-            if (s.one_shot) llama_free(run_ctx);
             r.ok = false;
             r.error = "context_length_exceeded";
             return r;
@@ -399,7 +476,6 @@ public:
             truncated = true;
         }
         if (tokens.empty()) {
-            if (s.one_shot) llama_free(run_ctx);
             r.ok = false;
             r.error = "empty prompt";
             return r;
@@ -410,21 +486,30 @@ public:
         // requête précédente reste dans le cache KV ; seul le delta est préfillé.
         // Jamais en one-shot : contexte vierge, cache du chat non consulté.
         size_t prefix = 0;
-        if (!truncated && !s.one_shot) {
+        if (!mtp_depth_ && !truncated && !s.one_shot) {
             while (prefix < cache_tokens_.size() && prefix < tokens.size() - 1 &&
                    cache_tokens_[prefix] == tokens[prefix]) prefix++;
         }
         auto* mem = llama_get_memory(run_ctx);
-        if (prefix > 0 && llama_memory_seq_rm(mem, 0, (llama_pos)prefix, -1)) {
-            // cache conservé jusqu'à `prefix` (seq_rm peut échouer sur SWA -> repli)
-        } else {
-            llama_memory_clear(mem, true);
-            prefix = 0;
+        if (!mtp_depth_) {
+            if (prefix == 0 || !llama_memory_seq_rm(mem, 0, (llama_pos)prefix, -1)) {
+                llama_memory_clear(mem, true);
+                prefix = 0;
+            }
         }
+#ifdef EIE_HAS_MTP
+        else {
+            if (!mtp->valid() || !mtp->reset()) {
+                r.ok = false;
+                r.error = "MTP context initialization failed";
+                return r;
+            }
+        }
+#endif
 
         const llama_vocab* vocab = llama_model_get_vocab(model_);
-        const int chunk = expert_stream_ ? 1 : 512;
-        llama_batch batch = llama_batch_init(chunk, 0, 1);
+        const int chunk = expert_stream_ ? 1 : std::min(512, (int)llama_n_batch(run_ctx));
+        DecodeBatch batch(run_ctx, chunk);
 
         // Prompt evaluation (chunked), à partir du préfixe réutilisé
         bool decode_ok = true;
@@ -433,19 +518,23 @@ public:
         for (size_t off = prefix; off < tokens.size(); off += chunk) {
             if (cancelled()) { was_cancelled = true; break; }
             size_t end = std::min(tokens.size(), off + chunk);
-            common_batch_clear(batch);
-            for (size_t i = off; i < end; i++) {
-                common_batch_add(batch, tokens[i], (llama_pos)i, {0},
-                                 i == tokens.size() - 1);
+#ifdef EIE_HAS_MTP
+            if (mtp) {
+                decode_ok = mtp->prefill(tokens, off, end);
+                if (!decode_ok) break;
+                continue;
             }
-            if (llama_decode(run_ctx, batch) != 0 || (expert_stream_ && !expert_stream_->error().empty())) {
+#endif
+            batch.clear();
+            for (size_t i = off; i < end; i++) {
+                batch.add(tokens[i], (llama_pos)i, i == tokens.size() - 1);
+            }
+            if (batch.decode(run_ctx) != 0 || (expert_stream_ && !expert_stream_->error().empty())) {
                 decode_ok = false; break;
             }
         }
         r.reused_tokens = s.one_shot ? -1 : (int)prefix;
         if (was_cancelled || !decode_ok) {
-            llama_batch_free(batch);
-            if (s.one_shot) llama_free(run_ctx);
             if (was_cancelled) {
                 if (!s.one_shot) {
                     llama_memory_clear(mem, true);
@@ -464,7 +553,7 @@ public:
         // Use llama.cpp's shared sampler here so its trigger and prefill behavior
         // matches llama-server. Plain chat keeps EIE's historical sampler chain.
         common_sampler_ptr tool_sampler;
-        llama_sampler* smpl = nullptr;
+        std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)> smpl(nullptr, llama_sampler_free);
         if (s.chat_format.parse_tool_calls && !s.chat_format.grammar.empty()) {
             common_params_sampling params;
             params.top_k = s.top_k;
@@ -501,64 +590,78 @@ public:
             try {
                 tool_sampler = makeToolSampler(model_, params, tokens);
             } catch (const std::exception& e) {
-                llama_batch_free(batch);
-                if (s.one_shot) llama_free(run_ctx);
                 if (!s.one_shot) cache_tokens_.clear();
                 r.ok = false;
                 r.error = std::string("tool grammar initialization failed: ") + e.what();
                 return r;
             }
             if (!tool_sampler) {
-                llama_batch_free(batch);
-                if (s.one_shot) llama_free(run_ctx);
                 if (!s.one_shot) cache_tokens_.clear();
                 r.ok = false;
                 r.error = "tool grammar initialization failed";
                 return r;
             }
         } else {
-            smpl = llama_sampler_chain_init(llama_sampler_chain_default_params());
+            smpl.reset(llama_sampler_chain_init(llama_sampler_chain_default_params()));
             // Request overrides preserve the historical EIE repetition default.
-            llama_sampler_chain_add(smpl, penaltySampler(llama_sampler_init_penalties,
+            llama_sampler_chain_add(smpl.get(), penaltySampler(llama_sampler_init_penalties,
                 llama_vocab_n_tokens(vocab), s.repetition_penalty, s.presence_penalty));
-            llama_sampler_chain_add(smpl, llama_sampler_init_top_k(s.top_k));
-            llama_sampler_chain_add(smpl, llama_sampler_init_top_p(s.top_p, 1));
-            if (s.min_p > 0.0f) llama_sampler_chain_add(smpl, llama_sampler_init_min_p(s.min_p, 1));
-            llama_sampler_chain_add(smpl, llama_sampler_init_temp(s.temperature));
-            llama_sampler_chain_add(smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+            llama_sampler_chain_add(smpl.get(), llama_sampler_init_top_k(s.top_k));
+            llama_sampler_chain_add(smpl.get(), llama_sampler_init_top_p(s.top_p, 1));
+            if (s.min_p > 0.0f) llama_sampler_chain_add(smpl.get(), llama_sampler_init_min_p(s.min_p, 1));
+            llama_sampler_chain_add(smpl.get(), llama_sampler_init_temp(s.temperature));
+            llama_sampler_chain_add(smpl.get(), llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
         }
 
         // Generation loop
         TextOutput output(s.stop, s.on_token);
-        if (!s.one_shot) cache_tokens_ = tokens; // les tokens générés s'y ajoutent
+        if (!s.one_shot && !mtp_depth_) cache_tokens_ = tokens;
         int n_past = (int)tokens.size();
         r.finish_reason = "length";
         if (expert_stream_) expert_stream_->tracePhase(RoutingPhase::Decode);
-        for (int i = 0; i < s.max_tokens && n_past < n_ctx; i++) {
-            if (cancelled()) { was_cancelled = true; break; }
-            llama_token id = tool_sampler ? common_sampler_sample(tool_sampler.get(), run_ctx, -1)
-                                          : llama_sampler_sample(smpl, run_ctx, -1);
+        auto sample = [&](int32_t index) {
+            llama_token id = tool_sampler ? common_sampler_sample(tool_sampler.get(), run_ctx, index)
+                                          : llama_sampler_sample(smpl.get(), run_ctx, index);
             if (tool_sampler) common_sampler_accept(tool_sampler.get(), id, true);
+            return id;
+        };
+        auto emit = [&](llama_token id) {
             ++r.tokens; // Include a sampled EOG or token containing a stop sequence.
-            if (llama_vocab_is_eog(vocab, id)) { r.finish_reason = "stop"; break; }
-            std::string piece = common_token_to_piece(run_ctx, id);
-            if (!output.push(piece)) {
-                was_cancelled = output.cancelled();
-                if (output.stopped()) r.finish_reason = "stop";
-                break;
+            if (llama_vocab_is_eog(vocab, id)) {
+                r.finish_reason = "stop";
+                return false;
             }
-            common_batch_clear(batch);
-            common_batch_add(batch, id, n_past++, {0}, true);
-            if (llama_decode(run_ctx, batch) != 0 || (expert_stream_ && !expert_stream_->error().empty())) {
-                decode_ok = false; break;
+            if (output.push(common_token_to_piece(run_ctx, id))) return true;
+            was_cancelled = output.cancelled();
+            if (output.stopped()) r.finish_reason = "stop";
+            return false;
+        };
+#ifdef EIE_HAS_MTP
+        if (mtp) {
+            auto check_cancel = [&] {
+                if (cancelled()) was_cancelled = true;
+                return was_cancelled;
+            };
+            decode_ok = mtp->generate(tokens, s.max_tokens, sample, emit, check_cancel,
+                                      r.drafted_tokens, r.accepted_draft_tokens);
+            std::cout << "[MTP] " << alias << " draft=" << r.drafted_tokens
+                      << " accepted=" << r.accepted_draft_tokens << std::endl;
+        } else
+#endif
+        {
+            for (int i = 0; i < s.max_tokens && n_past < n_ctx; i++) {
+                if (cancelled()) { was_cancelled = true; break; }
+                llama_token id = sample(-1);
+                if (!emit(id)) break;
+                batch.clear();
+                batch.add(id, n_past++, true);
+                if (batch.decode(run_ctx) != 0 || (expert_stream_ && !expert_stream_->error().empty())) {
+                    decode_ok = false; break;
+                }
+                if (!s.one_shot) cache_tokens_.push_back(id); // Only tokens actually decoded into KV.
             }
-            if (!s.one_shot) cache_tokens_.push_back(id); // Only tokens actually decoded into KV.
         }
         if (decode_ok && !was_cancelled && !output.finish()) was_cancelled = true;
-
-        if (smpl) llama_sampler_free(smpl);
-        llama_batch_free(batch);
-        if (s.one_shot) llama_free(run_ctx);
 
         r.text = output.text();
         r.ok = decode_ok;
@@ -579,10 +682,17 @@ public:
             try {
                 common_chat_parser_params parser_params;
                 parser_params.format = static_cast<common_chat_format>(s.chat_format.parser_format);
+#ifdef EIE_HAS_MTP
+                parser_params.generation_prompt = common_chat_input_tokenize(vocab, s.chat_format.generation_prompt);
+                if (s.chat_format.parser_arena) parser_params.parser = *s.chat_format.parser_arena;
+                auto parsed = common_chat_parse(common_chat_input_tokenize(vocab, r.text),
+                                                r.finish_reason == "length", parser_params);
+#else
                 parser_params.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
                 parser_params.generation_prompt = s.chat_format.generation_prompt;
                 parser_params.parser.load(s.chat_format.parser);
                 auto parsed = common_chat_parse(r.text, r.finish_reason == "length", parser_params);
+#endif
                 r.text = parsed.content;
                 r.reasoning_content = parsed.reasoning_content;
                 if (r.finish_reason != "length" && s.chat_format.parse_tool_calls) {
@@ -616,12 +726,11 @@ public:
         if (tokens.empty()) return {};
         if ((int)tokens.size() > 2048) tokens.resize(2048);
 
-        llama_batch batch = llama_batch_init((int)tokens.size(), 0, 1);
-        common_batch_clear(batch);
+        DecodeBatch batch(ctx_, (int)tokens.size());
+        batch.clear();
         for (size_t i = 0; i < tokens.size(); i++)
-            common_batch_add(batch, tokens[i], (llama_pos)i, {0}, true);
-        int rc = llama_decode(ctx_, batch);
-        llama_batch_free(batch);
+            batch.add(tokens[i], (llama_pos)i, true);
+        int rc = batch.decode(ctx_);
         if (rc != 0) return {};
 
         const float* v = llama_get_embeddings_seq(ctx_, 0);
@@ -673,6 +782,9 @@ public:
 
     void unload() override {
         tmpls_.reset();
+#ifdef EIE_HAS_MTP
+        mtp_.reset();
+#endif
         if (ctx_)   { llama_free(ctx_); ctx_ = nullptr; }
         if (model_) { llama_model_free(model_); model_ = nullptr; }
         expert_stream_.reset();
@@ -685,22 +797,8 @@ public:
         std::cout << "[" << name() << "] adapt KV " << kv_.type_v << " -> " << kv.type_v << std::endl;
         // Reallocate the context with the new KV quantization (weights stay loaded)
         std::lock_guard<std::mutex> lock(infer_mutex_);
-        llama_context_params cp = llama_context_default_params();
-        cp.n_ctx = kv.n_ctx;
-        cp.n_threads = threads_;
-        cp.n_threads_batch = threads_;
-        cp.flash_attn_type = kv.flash_attn ? LLAMA_FLASH_ATTN_TYPE_AUTO
-                                           : LLAMA_FLASH_ATTN_TYPE_DISABLED;
-        cp.type_k = mapKvType(kv.type_k);
-        cp.type_v = mapKvType(kv.type_v);
-        if (expert_stream_) expert_stream_->configure(cp);
-        llama_context* nctx = llama_init_from_model(model_, cp);
-        if (!nctx) return false;
-        if (ctx_) llama_free(ctx_);
-        ctx_ = nctx;
+        if (!replaceContext(false, kv)) return false;
         kv_ = kv;
-        embed_mode_ = false;
-        cache_tokens_.clear();
         return true;
     }
 };
@@ -725,6 +823,10 @@ public:
     }
 
     bool load(const ModelParams& p) override {
+        if (p.mtp_draft_tokens != 0) {
+            std::cerr << "[MTP] " << p.alias << " requires the upstream llama.cpp runtime" << std::endl;
+            return false;
+        }
         path_ = p.path;
         alias = p.alias;
         threads_ = p.n_threads;
